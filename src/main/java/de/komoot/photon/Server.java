@@ -17,15 +17,19 @@ import org.apache.logging.log4j.Logger;
 import org.codelibs.opensearch.runner.OpenSearchRunner;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.client.json.JsonData;
 import org.opensearch.client.json.jackson.JacksonJsonpMapper;
 import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.opensearch._types.HealthStatus;
 import org.opensearch.client.opensearch._types.OpenSearchException;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
+import org.opensearch.common.Priority;
+import org.opensearch.transport.client.Requests;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 
 @NullMarked
 public class Server {
@@ -39,6 +43,20 @@ public class Server {
      * version, increase the dev version.
      */
     public static final String DATABASE_VERSION = "1.0.0-4";
+
+    /**
+     * Системное свойство: сколько секунд при старте ждать жёлтый статус индекса
+     * (по умолчанию {@value #DEFAULT_CLUSTER_HEALTH_TIMEOUT_SEC}).
+     * <p>
+     * Стоковый {@code OpenSearchRunner.ensureYellow} ждёт 30 с и бросает исключение.
+     * При занятом диске (например, на том же сервере принимают большой файл) индекс
+     * восстанавливается дольше: Photon завершается, systemd перезапускает его, и так
+     * по кругу, пока диск не освободится (28.11.2026 — поиск не работал почти 4 часа).
+     */
+    public static final String CLUSTER_HEALTH_TIMEOUT_PROPERTY = "photon.clusterHealthTimeoutSec";
+    private static final int DEFAULT_CLUSTER_HEALTH_TIMEOUT_SEC = 300;
+    /* Один запрос статуса длится столько секунд, пока индекс не готов. */
+    private static final int CLUSTER_HEALTH_POLL_SEC = 5;
 
     private static final Logger LOGGER = LogManager.getLogger();
 
@@ -100,7 +118,7 @@ public class Server {
                 .numOfNode(1)
         );
 
-        runner.ensureYellow();
+        waitForYellow(runner);
 
         HttpHost[] hosts = new HttpHost[runner.getNodeSize()];
 
@@ -109,6 +127,41 @@ public class Server {
         }
 
         return hosts;
+    }
+
+    /**
+     * Ждёт жёлтый статус индекса до {@value #DEFAULT_CLUSTER_HEALTH_TIMEOUT_SEC} секунд
+     * (настраивается свойством {@link #CLUSTER_HEALTH_TIMEOUT_PROPERTY}); при истечении
+     * срока бросает исключение, как и стоковый {@code OpenSearchRunner.ensureYellow}.
+     */
+    private static void waitForYellow(OpenSearchRunner openSearchRunner) {
+        final int timeoutSec = Integer.getInteger(CLUSTER_HEALTH_TIMEOUT_PROPERTY, DEFAULT_CLUSTER_HEALTH_TIMEOUT_SEC);
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec);
+        int waited = 0;
+        while (true) {
+            final ClusterHealthResponse health = openSearchRunner.client().admin().cluster()
+                    .health(Requests.clusterHealthRequest()
+                            .waitForNoRelocatingShards(true)
+                            .waitForYellowStatus()
+                            .waitForEvents(Priority.LANGUID)
+                            .timeout(CLUSTER_HEALTH_POLL_SEC + "s"))
+                    .actionGet();
+            if (!health.isTimedOut()) {
+                if (waited > 0) {
+                    LOGGER.info("Index reached yellow status after {}s.", waited);
+                }
+                return;
+            }
+            if (System.nanoTime() - deadline >= 0) {
+                throw new IllegalStateException(
+                        "Index failed to reach yellow status within " + timeoutSec + "s. Exiting...");
+            }
+            waited += CLUSTER_HEALTH_POLL_SEC;
+            if (waited % 30 == 0) {
+                LOGGER.warn("Index is not yellow yet ({}s of {}s): the disk may be busy, waiting.",
+                        waited, timeoutSec);
+            }
+        }
     }
 
     public void waitForReady() throws IOException {
