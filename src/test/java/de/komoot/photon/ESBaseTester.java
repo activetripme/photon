@@ -1,5 +1,6 @@
 package de.komoot.photon;
 
+import de.komoot.photon.analyzer.config.AnalyzerConfig;
 import de.komoot.photon.nominatim.model.AddressRow;
 import de.komoot.photon.nominatim.model.AddressType;
 import de.komoot.photon.nominatim.model.NameMap;
@@ -8,6 +9,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.locationtech.jts.geom.*;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
+import tools.jackson.dataformat.yaml.YAMLMapper;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -22,6 +24,7 @@ public class ESBaseTester {
 
     private TestServer server;
     private final DatabaseProperties dbProperties = new DatabaseProperties();
+    private AnalyzerConfig analyzerConfig = new AnalyzerConfig();
 
     protected NameMap makeDocNames(String... names) {
         Map<String, String> nameMap = new HashMap<>();
@@ -75,18 +78,41 @@ public class ESBaseTester {
         server.reloadDBProperties(dbProperties);
     }
 
+    public void setUpES(Path dataDirectory, List<String> normalizationFilters) throws IOException {
+        server = new TestServer(dataDirectory.toString(), TEST_CLUSTER_NAME);
+        server.reloadDBProperties(dbProperties, normalizationFilters);
+    }
+
     protected Importer makeImporter() {
-        return server.createImporter(dbProperties);
+        return server.createImporter(dbProperties, analyzerConfig);
     }
 
     protected Updater makeUpdater() {
-        return server.createUpdater(dbProperties);
+        return server.createUpdater(dbProperties, analyzerConfig);
     }
 
     protected Server getServer() {
         assert server != null;
 
         return server.getServer();
+    }
+
+    protected void setupDocs(PhotonDoc... docs) {
+        Importer instance = makeImporter();
+        for (var doc : docs) {
+            instance.add(List.of(doc));
+        }
+        instance.finish();
+        refresh();
+    }
+
+    protected void updateDocs(PhotonDoc... docs) {
+        Updater updater = makeUpdater();
+        for (var doc : docs) {
+            updater.addOrUpdate(List.of(doc));
+        }
+        updater.finish();
+        refresh();
     }
 
     protected TestServer getTestServer() {
@@ -97,6 +123,16 @@ public class ESBaseTester {
 
     protected DatabaseProperties getProperties() {
         return dbProperties;
+    }
+
+    protected void setAnalyzerConfig(String config) {
+        analyzerConfig = YAMLMapper.shared().readValue(config, AnalyzerConfig.class);
+        dbProperties.setInputNormalizerRules(analyzerConfig.getInputNormalizerRules());
+    }
+
+    protected void setDefaultAnalyzerConfig() {
+        analyzerConfig = AnalyzerConfig.createDefault();
+        dbProperties.setInputNormalizerRules(analyzerConfig.getInputNormalizerRules());
     }
 
     protected void refresh() {

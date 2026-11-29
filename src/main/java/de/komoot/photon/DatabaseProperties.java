@@ -26,8 +26,15 @@ public class DatabaseProperties {
     private boolean supportStructuredQueries = true;
     private boolean supportGeometries = false;
     private boolean synonymsInstalled = false;
+    // Transitory attribute that checks that the version supports the
+    // newer installation method of synonyms. Can be removed when
+    // database version becomes greater than 1.0.0-4.
+    private boolean synonymFiltersAvailable = false;
     private ConfigExtraTags extraTags = new ConfigExtraTags();
     private boolean reverseOnly = false;
+    // Normalization of database input and queries.
+    // This must remain stable over the existence of the database.
+    private List<String> inputNormalizerRules = List.of();
 
     // Сериализуемые префиксы имён (см. NameNormalizer, ConfigNamePrefixes).
     // Пусто/null — нормализатор отключён. Сохраняются при импорте и восстанавливаются
@@ -115,6 +122,14 @@ public class DatabaseProperties {
         return synonymsInstalled;
     }
 
+    public void setSynonymFiltersAvailable(boolean synonymFiltersAvailable) {
+        this.synonymFiltersAvailable = synonymFiltersAvailable;
+    }
+
+    public boolean getSynonymFiltersAvailable() {
+        return this.synonymFiltersAvailable;
+    }
+
     public ConfigExtraTags configExtraTags() {
         return extraTags;
     }
@@ -178,5 +193,13 @@ public class DatabaseProperties {
         this.nameNormalizer = nameNormalizer;
         this.namePrefixes = nameNormalizer.isEnabled() ? nameNormalizer.getPrefixes() : null;
         return this;
+    }
+
+    public List<String> getInputNormalizerRules() {
+        return inputNormalizerRules;
+    }
+
+    public void setInputNormalizerRules(List<String> inputNormalizerRules) {
+        this.inputNormalizerRules = inputNormalizerRules;
     }
 }

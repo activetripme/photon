@@ -1,15 +1,15 @@
 package de.komoot.photon.opensearch;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.module.SimpleModule;
 import de.komoot.photon.DatabaseProperties;
 import de.komoot.photon.PhotonDoc;
+import de.komoot.photon.analyzer.config.AnalyzerConfig;
 import de.komoot.photon.nominatim.model.NameMap;
 import de.komoot.photon.nominatim.model.NameNormalizer;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.module.SimpleModule;
 
-import java.io.StringWriter;
 import java.util.Map;
 import java.util.Set;
 
@@ -22,19 +22,18 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PhotonDocSerializerTest {
 
-    private JsonNode serialize(PhotonDoc doc) throws Exception {
-        var mapper = new ObjectMapper();
-        var module = new SimpleModule();
-        module.addSerializer(PhotonDoc.class, new PhotonDocSerializer(new DatabaseProperties()));
-        mapper.registerModule(module);
+    private JsonNode serialize(PhotonDoc doc) {
+        var serializer = new PhotonDocSerializer();
+        serializer.configure(new DatabaseProperties(), AnalyzerConfig.createDefault());
 
-        StringWriter sw = new StringWriter();
-        mapper.writeValue(sw, doc);
-        return mapper.readTree(sw.toString());
+        var module = new SimpleModule();
+        module.addSerializer(PhotonDoc.class, serializer);
+
+        return JsonMapper.builder().addModule(module).build().valueToTree(doc);
     }
 
     @Test
-    void nameFieldHoldsFullNameForDisplay() throws Exception {
+    void nameFieldHoldsFullNameForDisplay() {
         PhotonDoc doc = new PhotonDoc("1", "W", 2, "water", "lake");
         doc.names(NameMap.makeForPlace(Map.of("name", "озеро Байкал"), Set.of()));
         new NameNormalizer(Set.of("озеро")).applyTo(doc);
@@ -42,9 +41,9 @@ class PhotonDocSerializerTest {
         JsonNode root = serialize(doc);
 
         // properties.name = полное имя (для выдачи)
-        assertThat(root.path("name").path("default").asText()).isEqualTo("озеро Байкал");
+        assertThat(root.path("name").path("default").asString()).isEqualTo("озеро Байкал");
         // collector.name — очищенный токен (для поиска): «Байкал», без «озеро»
-        String collectorName = root.path("collector").path("name").asText();
+        String collectorName = root.path("collector").path("name").asString();
         assertThat(collectorName).contains("Байкал");
         assertThat(collectorName).doesNotContain("озеро");
         // collector.field.name — массив из чистых значений
@@ -53,14 +52,14 @@ class PhotonDocSerializerTest {
     }
 
     @Test
-    void displayNameFallsBackToNameWhenNormalizerDisabled() throws Exception {
+    void displayNameFallsBackToNameWhenNormalizerDisabled() {
         // Регрессия: без нормализатора _source.name = name, ничего не режется.
         PhotonDoc doc = new PhotonDoc("1", "W", 2, "water", "lake");
         doc.names(NameMap.makeForPlace(Map.of("name", "озеро Байкал"), Set.of()));
 
         JsonNode root = serialize(doc);
 
-        assertThat(root.path("name").path("default").asText()).isEqualTo("озеро Байкал");
-        assertThat(root.path("collector").path("name").asText()).contains("озеро");
+        assertThat(root.path("name").path("default").asString()).isEqualTo("озеро Байкал");
+        assertThat(root.path("collector").path("name").asString()).contains("озеро");
     }
 }

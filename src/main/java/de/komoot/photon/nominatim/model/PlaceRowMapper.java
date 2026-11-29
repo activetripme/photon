@@ -8,7 +8,6 @@ import org.springframework.jdbc.core.RowMapper;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
-import java.util.regex.Pattern;
 
 /**
  * Maps the basic attributes of a placex table row to a PhotonDoc.
@@ -18,23 +17,27 @@ import java.util.regex.Pattern;
  */
 @NullMarked
 public class PlaceRowMapper implements RowMapper<PhotonDoc> {
-    private static final Pattern CATEGORY_PATTERN = Pattern.compile(
-            String.format("[%s]+", PhotonDoc.CATEGORY_VALID_CHARS));
-
     private final DBDataAdapter dbutils;
     private final Set<String> languages;
     private final boolean useGeometryColumn;
+    private final boolean useCategoriesColumn;
     private final NameNormalizer nameNormalizer;
 
     public PlaceRowMapper(DBDataAdapter dbutils, Set<String> languages, boolean useGeometryColumn) {
-        this(dbutils, languages, useGeometryColumn, NameNormalizer.empty());
+        this(dbutils, languages, useGeometryColumn, false, NameNormalizer.empty());
     }
 
     public PlaceRowMapper(DBDataAdapter dbutils, Set<String> languages, boolean useGeometryColumn,
-                          NameNormalizer nameNormalizer) {
+                          boolean useCategoriesColumn) {
+        this(dbutils, languages, useGeometryColumn, useCategoriesColumn, NameNormalizer.empty());
+    }
+
+    public PlaceRowMapper(DBDataAdapter dbutils, Set<String> languages, boolean useGeometryColumn,
+                          boolean useCategoriesColumn, NameNormalizer nameNormalizer) {
         this.dbutils = dbutils;
         this.languages = languages;
         this.useGeometryColumn = useGeometryColumn;
+        this.useCategoriesColumn = useCategoriesColumn;
         this.nameNormalizer = nameNormalizer;
     }
 
@@ -50,20 +53,31 @@ public class PlaceRowMapper implements RowMapper<PhotonDoc> {
             extratags.put("admin_level", String.valueOf(rs.getInt("admin_level")));
         }
 
-        if (!CATEGORY_PATTERN.matcher(osmKey).matches()) {
+        if (!PhotonDoc.isValidCategoryLabel(osmKey)) {
             osmKey = "place";
             osmValue = "yes";
-        } else if (!CATEGORY_PATTERN.matcher(osmValue).matches()) {
+        } else if (!PhotonDoc.isValidCategoryLabel(osmValue)) {
             osmValue = "yes";
         }
         String place = extratags.get("place");
         if (place == null) {
             place = extratags.get("linked_place");
         }
-        if (place != null && CATEGORY_PATTERN.matcher(place).matches()) {
+        if (place != null && PhotonDoc.isValidCategoryLabel(place)) {
             // take more specific extra tag information
             osmKey = "place";
             osmValue = place;
+        }
+
+        var categories = new ArrayList<String>();
+        categories.add(String.format("osm.%s.%s", osmKey, osmValue));
+        if (useCategoriesColumn) {
+            var dbCategories = rs.getArray("categories");
+            if (dbCategories != null) {
+                for (Object cat : (Object[]) dbCategories.getArray()) {
+                    categories.add(String.valueOf(cat));
+                }
+            }
         }
 
         var addressType = AddressType.fromRank(rs.getInt("rank_address"));
@@ -72,7 +86,7 @@ public class PlaceRowMapper implements RowMapper<PhotonDoc> {
                 osmKey, osmValue)
                 .names(NameMap.makeForPlace(dbutils.getMap(rs, "name"), languages))
                 .extraTags(Collections.unmodifiableMap(extratags))
-                .categories(List.of(String.format("osm.%s.%s", osmKey, osmValue)))
+                .categories(categories)
                 .bbox(dbutils.extractGeometry(rs, "bbox"))
                 .countryCode(rs.getString("country_code"))
                 .centroid(Objects.requireNonNull(dbutils.extractGeometry(rs, "centroid")))
@@ -125,6 +139,9 @@ public class PlaceRowMapper implements RowMapper<PhotonDoc> {
 
         if (useGeometryColumn) {
             sql += ", p.geometry";
+        }
+        if (useCategoriesColumn) {
+            sql += ", p.categories";
         }
 
         return sql;

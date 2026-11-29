@@ -7,7 +7,7 @@ public class IdentifierValidator implements IParameterValidator {
 
     @Override
     public void validate(String name, String value) throws ParameterException {
-        if (value.matches(".*[\\\"',.;$%&/()<>{}=?^*#].*")) {
+        if (value.matches(".*[\"',.;$%&/()<>{}=?^*#\\\\].*")) {
             throw new ParameterException("Parameter " + name + " must not contain special characters.");
         }
     }

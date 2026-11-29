@@ -1,10 +1,6 @@
 package de.komoot.photon.query;
 
-import de.komoot.photon.ESBaseTester;
-import de.komoot.photon.PhotonDoc;
-import de.komoot.photon.Importer;
 import de.komoot.photon.nominatim.model.AddressType;
-import de.komoot.photon.searcher.PhotonResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -21,42 +17,19 @@ import java.util.stream.Collectors;
 /**
  * Tests for queries in different languages.
  */
-class QueryByLanguageTest extends ESBaseTester {
-    private int testDocId = 10001;
-
+class QueryByLanguageTest extends BaseTesterQuery {
     @TempDir
     private Path dataDirectory;
 
-    private Importer setup(String... languages) throws IOException {
+    private void setup(String... languages) throws IOException {
         getProperties().setLanguages(Arrays.stream(languages).collect(Collectors.toSet()));
         setUpES(dataDirectory);
-        return makeImporter();
-    }
-
-    private PhotonDoc createDoc(String... names) {
-        ++testDocId;
-        return new PhotonDoc()
-                .placeId(Integer.toString(testDocId)).osmType("W").osmId(testDocId).tagKey("place").tagValue("city")
-                .names(makeDocNames(names));
-    }
-
-    private List<PhotonResult> search(String query, String lang) {
-        final var request = new SimpleSearchRequest();
-        request.setQuery(query);
-        request.setLanguage(lang);
-
-        return getServer().createSearchHandler(1).search(request).toList();
     }
 
     @Test
     void queryNonStandardLanguages() throws IOException {
-        Importer instance = setup("en", "fi");
-
-        instance.add(List.of(
-                createDoc("name", "original", "name:fi", "finish", "name:ru", "russian")));
-
-        instance.finish();
-        refresh();
+        setup("en", "fi");
+        setupDocs(createDoc("name", "original", "name:fi", "finish", "name:ru", "russian"));
 
         assertThat(search("original", "en")).hasSize(1);
         assertThat(search("finish", "en")).hasSize(1);
@@ -65,11 +38,8 @@ class QueryByLanguageTest extends ESBaseTester {
 
     @Test
     void queryAltNames() throws IOException {
-        Importer instance = setup("de");
-        instance.add(List.of(
-                createDoc("name", "simple", "alt_name", "ancient", "name:de", "einfach")));
-        instance.finish();
-        refresh();
+        setup("de");
+        setupDocs(createDoc("name", "simple", "alt_name", "ancient", "name:de", "einfach"));
 
         assertThat(search("simple", "de")).hasSize(1);
         assertThat(search("einfach", "de")).hasSize(1);
@@ -79,17 +49,15 @@ class QueryByLanguageTest extends ESBaseTester {
     @ParameterizedTest
     @EnumSource(names = {"STREET", "LOCALITY", "DISTRICT", "CITY", "COUNTRY", "STATE"})
     void queryAddressPartsLanguages(AddressType addressType) throws IOException {
-        Importer instance = setup("en", "de");
+        setup("en", "de");
 
-        PhotonDoc doc = createDoc("name", "here").tagKey("place").tagValue("house");
+        var doc = createDoc("name", "here").tagKey("place").tagValue("house");
 
         doc.setAddressPartIfNew(addressType, makeAddressNames(
                 "name", "original",
                 "name:de", "deutsch"));
 
-        instance.add(List.of(doc));
-        instance.finish();
-        refresh();
+        setupDocs(doc);
 
         assertThat(search("here, original", "de")).hasSize(1);
         assertThat(search("here, Deutsch", "de")).hasSize(1);
@@ -98,11 +66,8 @@ class QueryByLanguageTest extends ESBaseTester {
     @ParameterizedTest
     @ValueSource(strings = {"default", "de", "en"})
     void queryAltNamesFuzzy(String lang) throws IOException {
-        Importer instance = setup("de", "en");
-        instance.add(List.of(
-                createDoc("name", "simple", "alt_name", "ancient", "name:de", "einfach")));
-        instance.finish();
-        refresh();
+        setup("de", "en");
+        setupDocs(createDoc("name", "simple", "alt_name", "ancient", "name:de", "einfach"));
 
         assertThat(search("simplle", lang)).hasSize(1);
         assertThat(search("einfah", lang)).hasSize(1);
