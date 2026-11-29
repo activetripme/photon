@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
+## [1.3.3] - 2026-11-29 (activetripme)
+
+* wait up to 5 minutes (system property `photon.clusterHealthTimeoutSec`) for the index
+  to reach yellow status at startup instead of 30 seconds: on a busy disk the index
+  needs longer and Photon used to exit and restart in a loop
+
 ## [1.3.0] - 2026-08-07
 
 * scale down importance of lower ranked places when importing from Nominatim
