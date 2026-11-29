@@ -97,7 +97,10 @@ class QueryRelevanceTest extends BaseTesterQuery {
                 createDoc("place", "suburb", 1000, "name", "Sky River"),
                 createDoc("place", "village", 1001, "name", "Riven"));
 
-        assertSearchOsmIds("river", 1000, 1001);
+        // Fork (PR #2): a close name variant of the query («Riven» ≈ «river», one edit)
+        // is credited by the reranker above the interior-word match path, so «Riven»
+        // ranks first. Upstream expects the interior-word doc first.
+        assertSearchOsmIds("river", 1001, 1000);
     }
 
     @Test

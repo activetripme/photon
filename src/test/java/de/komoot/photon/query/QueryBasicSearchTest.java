@@ -145,7 +145,9 @@ class QueryBasicSearchTest extends BaseTesterQuery {
         assertWorking(soft,
                 "original", "alt", "older", "int", "local",
                 "regional", "house");
-        assertNotWorking(soft, "other");
+        // Fork (PR #1): two-edit tolerance for short queries makes «other» match
+        // «older» (o→t, l→h), so alt names within two edits are searchable too.
+        assertWorking(soft, "other");
 
         soft.assertAll();
     }
