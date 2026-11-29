@@ -1,8 +1,5 @@
 package de.komoot.photon.opensearch;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import de.komoot.photon.ConfigClassificationTerm;
 import de.komoot.photon.ConfigSynonyms;
 import de.komoot.photon.UsageException;
 import org.jspecify.annotations.NullMarked;
@@ -11,7 +8,6 @@ import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.opensearch._types.analysis.CustomAnalyzer;
 import org.opensearch.client.opensearch.indices.IndexSettingsAnalysis;
 
-import java.io.File;
 import java.io.IOException;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -33,16 +29,23 @@ public class IndexSettingBuilder {
 
     private final IndexSettingsAnalysis.Builder settings = new IndexSettingsAnalysis.Builder();
     private int numShards = 1;
-    private boolean hasSynonymFilter = false;
-    private boolean hasClassificationFilter = false;
+    @Nullable private ConfigSynonyms synonymConfig;
+
+    public IndexSettingBuilder() {
+    }
+
+    public IndexSettingBuilder(@Nullable ConfigSynonyms synonyms) {
+        synonymConfig = synonyms;
+    }
 
     public IndexSettingBuilder setShards(int numShards) {
         this.numShards = numShards;
         return this;
     }
 
-    public void createIndex(OpenSearchClient client, String indexName) throws IOException {
-        addDefaultSettings();
+    public void createIndex(OpenSearchClient client, String indexName, List<String> normalizationFilters) throws IOException {
+        addDefaultSettings(normalizationFilters);
+        updateSynonymFilters();
 
         client.indices().create(r -> r
                 .index(indexName)
@@ -52,7 +55,7 @@ public class IndexSettingBuilder {
     }
 
     public void updateIndex(OpenSearchClient client, String indexName) throws IOException {
-        addDefaultSettings();
+        updateSynonymFilters();
 
         client.indices().close(req -> req.index(indexName));
         try {
@@ -64,91 +67,67 @@ public class IndexSettingBuilder {
         }
     }
 
-    public IndexSettingBuilder setSynonymFile(@Nullable String synonymFile) throws IOException {
-        if (synonymFile != null) {
-            final var synonymConfig = new ObjectMapper()
-                    .configure(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES, true)
-                    .configure(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES, true)
-                    .readValue(new File(synonymFile), ConfigSynonyms.class);
+    private void updateSynonymFilters() {
+        final var synonyms = synonymConfig == null ? null : synonymConfig.getSearchSynonyms();
+        if (synonyms != null && !synonyms.isEmpty()) {
+            settings.filter(SYNONYM_FILTER, f -> f.definition(d -> d
+                    .synonymGraph(s -> s.synonyms(synonyms))
+            ));
+        } else {
+            settings.filter(SYNONYM_FILTER, f -> f.definition(d -> d
+                    .synonymGraph(s -> s.synonyms(List.of()))
+            ));
 
-            final var synonyms = synonymConfig.getSearchSynonyms();
-            if (synonyms != null && !synonyms.isEmpty()) {
-                settings.filter(SYNONYM_FILTER, f -> f.definition(d -> d
-                        .synonymGraph(s -> s.synonyms(synonyms))
-                ));
-                hasSynonymFilter = true;
-            }
-
-            if (!synonymConfig.getClassificationTerms().isEmpty()) {
-                setClassificationTerms(synonymConfig.getClassificationTerms());
-            }
         }
-        return this;
-    }
 
-    private void setClassificationTerms(Collection<ConfigClassificationTerm> terms) {
         // Collect for each term in the list the possible classification expansions.
         Map<String, Set<String>> collector = new HashMap<>();
-        for (var term : terms) {
-            String classString = term.getClassificationString();
+        if (synonymConfig != null && !synonymConfig.getClassificationTerms().isEmpty()) {
+            for (var term : synonymConfig.getClassificationTerms()) {
+                String classString = term.getClassificationString();
 
-            for (var repl : term.terms()) {
-                String norm = repl.toLowerCase().trim();
-                if (norm.indexOf(' ') >= 0) {
-                    throw new UsageException("Syntax error in synonym file: only single word classification terms allowed.");
-                }
+                for (var repl : term.terms()) {
+                    String norm = repl.toLowerCase().trim();
+                    if (norm.indexOf(' ') >= 0) {
+                        throw new UsageException("Syntax error in synonym file: only single word classification terms allowed.");
+                    }
 
-                if (norm.length() > 1) {
-                    collector.computeIfAbsent(norm, k -> new HashSet<>()).add(classString);
+                    if (norm.length() > 1) {
+                        collector.computeIfAbsent(norm, k -> new HashSet<>()).add(classString);
+                    }
                 }
             }
         }
 
         // Create the final list of synonyms. A term can expand to any classificator or not at all.
         if (!collector.isEmpty()) {
-            final var synonyms = collector.entrySet().stream()
+            final var classificators = collector.entrySet().stream()
                     .map(e -> String.join(" => ", e.getKey(), String.join(",", e.getValue())))
                     .collect(Collectors.toList());
 
             settings.filter(CLASSIFICATION_FILTER, f -> f.definition(d -> d
-                    .synonymGraph(s -> s.synonyms(synonyms))
+                    .synonymGraph(s -> s.synonyms(classificators))
             ));
-            hasClassificationFilter = true;
+        } else {
+            settings.filter(CLASSIFICATION_FILTER, f -> f.definition(d -> d
+                    .synonymGraph(s -> s.synonyms(List.of()))
+            ));
         }
     }
 
     private CustomAnalyzer buildSearchAnalyzer(List<String> normFilters) {
         final var builder = new CustomAnalyzer.Builder();
 
-        settings.tokenizer("search_tokenizer", t -> t.definition(d -> d
-                .simplePatternSplit(p -> p
-                        .pattern("[ ,!?;]+"))
-        ));
-
-        settings.filter("delimiter_search", f -> f.definition(d -> d
-                .wordDelimiterGraph(w -> w
-                        .splitOnNumerics(false)
-                        .stemEnglishPossessive(false)
-                        .preserveOriginal(false))
-        ));
-
         builder.charFilter("normalize_apostrophes");
         builder.tokenizer("search_tokenizer");
         builder.filter(normFilters);
-
-        List<String> extraFilters = new ArrayList<>();
-        if (hasSynonymFilter) {
-            extraFilters.add(SYNONYM_FILTER);
-        }
-        extraFilters.add("delimiter_search");
 
         settings.filter("multiplexer_search", f -> f.definition(d -> d
                 .multiplexer(m -> m
                         .preserveOriginal(false)
                         .filters("drop_classification,drop_empty_tokens,"
-                                + String.join(",", extraFilters))
-                        .filters((hasClassificationFilter ? CLASSIFICATION_FILTER + "," : "")
-                                + "keep_classification,drop_empty_tokens"))
+                                + SYNONYM_FILTER + ",delimiter_search")
+                        .filters(CLASSIFICATION_FILTER + ",keep_classification,drop_empty_tokens"))
         ));
         builder.filter("multiplexer_search");
 
@@ -177,13 +156,7 @@ public class IndexSettingBuilder {
         return builder.build();
     }
 
-    private void addDefaultSettings() {
-        final var NORMALIZATION_FILTERS = List.of(
-                "lowercase",
-                "asciifolding",
-                "german_normalization"
-        );
-
+    private void addDefaultSettings(List<String> normalizationFilters) {
         // Classification filtering.
         settings.filter("keep_classification", f -> f.definition(d -> d
                 .patternReplace(p -> p
@@ -243,13 +216,31 @@ public class IndexSettingBuilder {
                         .flags(""))
         ));
 
-        settings.analyzer("search", f -> f.custom(buildSearchAnalyzer(NORMALIZATION_FILTERS)));
+        settings.filter("delimiter_search", f -> f.definition(d -> d
+                .wordDelimiterGraph(w -> w
+                        .splitOnNumerics(false)
+                        .stemEnglishPossessive(false)
+                        .preserveOriginal(false))
+        ));
+
+
+        settings.tokenizer("search_tokenizer", t -> t.definition(d -> d
+                .simplePatternSplit(p -> p
+                        .pattern("[ ,!?;]+"))
+        ));
+
+        settings.analyzer("search", f -> f.custom(buildSearchAnalyzer(normalizationFilters)));
+        settings.analyzer("search_nosynonyms", f -> f.custom(b -> b
+                .charFilter("normalize_apostrophes")
+                .tokenizer("search_tokenizer")
+                .filter(normalizationFilters)
+                .filter("delimiter_search")));
 
         settings.analyzer("search_prefix", f -> f.custom(d -> d
                 .charFilter("normalize_apostrophes")
                 .tokenizer("keyword")
                 .filter("keep_alphanum")
-                .filter(NORMALIZATION_FILTERS)
+                .filter(normalizationFilters)
         ));
 
         // Collector analyzers.
@@ -311,10 +302,10 @@ public class IndexSettingBuilder {
 
 
         settings.analyzer("index_fullword", f -> f.custom(
-                buildClassificationAnalyser("fullword", NORMALIZATION_FILTERS, List.of())));
+                buildClassificationAnalyser("fullword", normalizationFilters, List.of())));
 
         settings.analyzer("index_ngram", f -> f.custom(
-                buildClassificationAnalyser("ngram", NORMALIZATION_FILTERS, List.of("prefix_edge_ngram"))
+                buildClassificationAnalyser("ngram", normalizationFilters, List.of("prefix_edge_ngram"))
         ));
 
         settings.analyzer("index_name_ngram", f -> f.custom(d -> d
@@ -324,7 +315,7 @@ public class IndexSettingBuilder {
                         "delimiter_whitespace",
                         "delimiter_terms",
                         "name_edge_ngram")
-                .filter(NORMALIZATION_FILTERS)
+                .filter(normalizationFilters)
                 .filter("unique")
         ));
 
@@ -333,7 +324,7 @@ public class IndexSettingBuilder {
                 .tokenizer("collection_split")
                 .filter("delimited_term_freq",
                         "keep_alphanum")
-                .filter(NORMALIZATION_FILTERS)
+                .filter(normalizationFilters)
                 .filter("prefix_edge_ngram", "unique")
         ));
 
@@ -341,7 +332,7 @@ public class IndexSettingBuilder {
                 .charFilter("normalize_apostrophes")
                 .tokenizer("keyword")
                 .filter("keep_alphanum")
-                .filter(NORMALIZATION_FILTERS)
+                .filter(normalizationFilters)
                 .filter("unique")
         ));
 
@@ -359,7 +350,7 @@ public class IndexSettingBuilder {
         settings.analyzer("index_raw", f -> f.custom(d -> d
                 .charFilter("normalize_apostrophes", "punctuationgreedy")
                 .tokenizer("standard")
-                .filter(NORMALIZATION_FILTERS)
+                .filter(normalizationFilters)
         ));
 
         settings.analyzer("index_categories", f -> f.custom(d -> d

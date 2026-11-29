@@ -1,12 +1,12 @@
 package de.komoot.photon;
 
+import de.komoot.photon.analyzer.normalization.Normalizer;
 import de.komoot.photon.cli.Commands;
 import de.komoot.photon.cli.PhotonCli;
 import de.komoot.photon.config.*;
 import de.komoot.photon.json.JsonDumper;
 import de.komoot.photon.json.JsonReader;
 import de.komoot.photon.metrics.MetricsConfig;
-import de.komoot.photon.nominatim.ImportThread;
 import de.komoot.photon.nominatim.NominatimImporter;
 import de.komoot.photon.nominatim.NominatimUpdater;
 import de.komoot.photon.query.*;
@@ -23,7 +23,6 @@ import org.locationtech.jts.geom.Envelope;
 import java.io.File;
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static de.komoot.photon.metrics.MetricsConfig.setupMetrics;
@@ -122,15 +121,13 @@ public class App {
             final JsonDumper jsonDumper = new JsonDumper(filename, dbProps);
             jsonDumper.writeHeader(connector.loadCountryNames(dbProps.getLanguages()));
 
-            final var importThread = new ImportThread(jsonDumper);
             try {
                 importFromDatabase(cli.getPostgresqlConfig(),
-                        cli.getGeneralConfig().getThreads(),
                         cli.getImportFilterConfig().getCountryCodes(),
-                        importThread,
+                        jsonDumper,
                         dbProps);
             } finally {
-                importThread.finish();
+                jsonDumper.finish();
             }
             LOGGER.info("Json dump was created: {}", filename);
         } catch (IOException e) {
@@ -148,36 +145,34 @@ public class App {
 
         try {
             LOGGER.info("Reinitializing database index with languages {}.", String.join(",", dbProperties.getLanguages()));
-            esServer.recreateIndex(dbProperties);
+            esServer.recreateIndex(dbProperties, cli.getLayoutConfig().getNormalizationFilters());
         } catch (IOException ex) {
             LOGGER.error("Cannot initialize database", ex);
             return;
         }
 
-        final int maxConcurrentBulks = Math.max(1, cli.getGeneralConfig().getThreads());
-        final var importThread = new ImportThread(esServer.createImporter(dbProperties, maxConcurrentBulks));
+        final var importer = esServer.createImporter(
+                dbProperties,
+                cli.getImportFilterConfig().getAnalyzerConfig(),
+                cli.getGeneralConfig().getThreads(),
+                true);
 
-        Date importDate = null;
+        Date importDate;
         try {
             if (cli.getImportFileConfig().isEnabled()) {
-                importDate = importFromFile(cli.getImportFileConfig(), importFilterConfig, importThread);
+                importDate = importFromFile(cli.getImportFileConfig(), importFilterConfig, importer);
             } else {
                 importDate = importFromDatabase(
                         cli.getPostgresqlConfig(),
-                        cli.getGeneralConfig().getThreads(),
                         importFilterConfig.getCountryCodes(),
-                        importThread,
+                        importer,
                         dbProperties);
             }
         } catch (IOException ex) {
             LOGGER.error("IO error while importing", ex);
             return;
         } finally {
-            importThread.finish();
-        }
-
-        if (importThread.hasErrors()) {
-            return;
+            importer.finish();
         }
 
         dbProperties.setImportDate(importDate);
@@ -188,12 +183,14 @@ public class App {
             return;
         }
 
+        esServer.mergeSegments();
+
         LOGGER.info("Database has been successfully set up with the following properties:\n{}", dbProperties);
     }
 
     @Nullable
-    private static Date importFromDatabase(PostgresqlConfig postgresqlConfig, int numThreads, String[] filterCountries,
-                                           ImportThread importThread, DatabaseProperties dbProperties) {
+    private static Date importFromDatabase(PostgresqlConfig postgresqlConfig, String[] filterCountries,
+                                           Importer importer, DatabaseProperties dbProperties) {
         LOGGER.info("Connecting to {}", postgresqlConfig.toString());
         final var connector = new NominatimImporter(postgresqlConfig, dbProperties);
         connector.prepareDatabase();
@@ -209,54 +206,15 @@ public class App {
                     .filter(s -> !s.isBlank()).toArray(String[]::new);
         }
 
-        if (numThreads == 1) {
-            for (var country : countries) {
-                connector.readCountry(country, importThread);
-            }
-        } else {
-            final Queue<String> todolist = new ConcurrentLinkedQueue<>(List.of(countries));
-
-            final List<Thread> readerThreads = new ArrayList<>(numThreads);
-
-            for (int i = 0; i < numThreads; ++i) {
-                final NominatimImporter threadConnector;
-                if (i > 0) {
-                    threadConnector = new NominatimImporter(postgresqlConfig, dbProperties);
-                    threadConnector.loadCountryNames(dbProperties.getLanguages());
-                } else {
-                    threadConnector = connector;
-                }
-                final int threadno = i;
-                Runnable runner = () -> {
-                    String nextCc = todolist.poll();
-                    while (nextCc != null) {
-                        LOGGER.info("Thread {}: reading country '{}'", threadno, nextCc);
-                        threadConnector.readCountry(nextCc, importThread);
-                        nextCc = todolist.poll();
-                    }
-                };
-                Thread thread = new Thread(runner);
-                thread.start();
-                readerThreads.add(thread);
-            }
-            readerThreads.forEach(t -> {
-                while (true) {
-                    try {
-                        t.join();
-                        break;
-                    } catch (InterruptedException e) {
-                        LOGGER.warn("Thread interrupted:", e);
-                        // Restore interrupted state.
-                        Thread.currentThread().interrupt();
-                    }
-                }
-            });
+        for (var country : countries) {
+            connector.readCountry(country, importer);
         }
+
         return connector.getLastImportDate();
     }
 
     @Nullable
-    private static Date importFromFile(ImportFileConfig importFileConfig, ImportFilterConfig args, ImportThread importerThread) throws IOException {
+    private static Date importFromFile(ImportFileConfig importFileConfig, ImportFilterConfig args, Importer importer) throws IOException {
         JsonReader reader;
         final String importFile = importFileConfig.getImportFile();
         if ("-".equals(importFile)) {
@@ -274,7 +232,7 @@ public class App {
         reader.readHeader();
         final var importDate = reader.getImportDate();
 
-        reader.readFile(importerThread);
+        reader.readFile(importer);
 
         return importDate;
     }
@@ -323,7 +281,7 @@ public class App {
         }
 
         NominatimUpdater nominatimUpdater = new NominatimUpdater(postgresqlConfig, dbProperties);
-        nominatimUpdater.setUpdater(server.createUpdater(dbProperties));
+        nominatimUpdater.setUpdater(server.createUpdater(dbProperties, importFilterConfig.getAnalyzerConfig()));
         return nominatimUpdater;
     }
 
@@ -335,7 +293,9 @@ public class App {
         DatabaseProperties dbProperties = server.loadFromDatabase();
 
         // Update the index settings in case there are any changes.
-        server.updateIndexSettings(args.getSynonymFile());
+        var synonyms = args.getSynonymFile() == null ? null : ConfigSynonyms.loadFromFile(args.getSynonymFile());
+
+        server.updateIndexSettings(synonyms);
         server.refreshIndexes();
 
         LOGGER.info("""
@@ -348,7 +308,7 @@ public class App {
                 dbProperties.getLanguages(), dbProperties.getImportDate(), dbProperties.getSupportGeometries());
 
         MetricsConfig metrics = setupMetrics(args.getMetrics(), server.getClient());
-        final var formatter = new GeoJsonFormatter();
+        final var formatter = new GeoJsonFormatter(args.isDebugModeEnabled());
 
         photonServer = Javalin.create(config -> {
             config.router.ignoreTrailingSlashes = true;
@@ -401,11 +361,11 @@ public class App {
 
             config.routes.exception(Exception.class, (e, ctx) ->
                     ctx.status(400)
-                            .result(formatter.formatError(e.getMessage()))
+                            .result(formatter.formatError(e))
             );
             config.routes.exception(BadRequestException.class, (e, ctx) ->
                     ctx.status(e.getHttpStatus())
-                            .result(formatter.formatError(e.getMessage()))
+                            .result(formatter.formatError(e))
             );
 
             config.events.serverStopped(() -> {
@@ -419,13 +379,15 @@ public class App {
             config.routes.get("/status", new StatusRequestHandler(server));
 
             if (!dbProperties.getReverseOnly()) {
+                var normalizer = Normalizer.fromICURules("photon-query-norm", dbProperties.getInputNormalizerRules());
                 config.routes.get("/api", new GenericSearchHandler<>(
                         new SimpleSearchRequestFactory(
                                 dbProperties.getLanguages(),
                                 args.getDefaultLanguage(),
                                 args.getMaxResults(),
-                                dbProperties.getSupportGeometries()),
-                        server.createSearchHandler(args.getQueryTimeout(), dbProperties.getNameNormalizer()),
+                                  dbProperties.getSupportGeometries(),
+                                  normalizer),
+                          server.createSearchHandler(args.getQueryTimeout(), dbProperties.getNameNormalizer(), synonyms),
                         formatter));
 
                 config.routes.get("/structured", new GenericSearchHandler<>(
@@ -433,7 +395,8 @@ public class App {
                                 dbProperties.getLanguages(),
                                 args.getDefaultLanguage(),
                                 args.getMaxResults(),
-                                dbProperties.getSupportGeometries()),
+                                dbProperties.getSupportGeometries(),
+                                normalizer),
                         server.createStructuredSearchHandler(args.getQueryTimeout()),
                         formatter));
             }
@@ -453,12 +416,13 @@ public class App {
                     throw new UsageException("Update API enabled, but Nominatim database is not prepared. Run -nominatim-update-init-for first.");
                 }
 
+                // Tiny pitfall in javalin: strings are treated as being json already by json().
                 config.routes.get("/nominatim-update/status", ctx ->
-                        ctx.status(200).json(updater.isBusy() ? "BUSY" : "OK")
+                        ctx.status(200).json('"' + (updater.isBusy() ? "BUSY" : "OK") + '"')
                 );
                 config.routes.get("/nominatim-update", ctx -> {
                     new Thread(() -> App.startNominatimUpdate(updater, server)).start();
-                    ctx.status(200).json("nominatim update started (more information in console output) ...");
+                    ctx.status(200).json("\"nominatim update started (more information in console output) ...\"");
                 });
             }
 

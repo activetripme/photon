@@ -1,5 +1,6 @@
 package de.komoot.photon.opensearch;
 
+import de.komoot.photon.ConfigSynonyms;
 import de.komoot.photon.nominatim.model.NameNormalizer;
 import de.komoot.photon.query.SimpleSearchRequest;
 import de.komoot.photon.searcher.PhotonResult;
@@ -15,6 +16,7 @@ import org.opensearch.client.opensearch.core.SearchResponse;
 import java.io.IOException;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -26,16 +28,24 @@ public class OpenSearchSearchHandler implements SearchHandler<SimpleSearchReques
     private final String queryTimeout;
     @Nullable
     private final NameNormalizer nameNormalizer;
+    @Nullable private final Map<String, String> synonyms;
 
     public OpenSearchSearchHandler(OpenSearchClient client, int queryTimeout) {
-        this(client, queryTimeout, null);
+        this(client, queryTimeout, null, null);
     }
 
     public OpenSearchSearchHandler(OpenSearchClient client, int queryTimeout,
                                    @Nullable NameNormalizer nameNormalizer) {
+        this(client, queryTimeout, nameNormalizer, null);
+    }
+
+    public OpenSearchSearchHandler(OpenSearchClient client, int queryTimeout,
+                                   @Nullable NameNormalizer nameNormalizer, @Nullable ConfigSynonyms synonyms) {
         this.client = client;
         this.queryTimeout = queryTimeout + "s";
         this.nameNormalizer = nameNormalizer;
+        this.synonyms = (synonyms == null || synonyms.getSearchSynonyms() == null)
+                ? null : QueryReranker.synonymMap(synonyms.getSearchSynonyms());
     }
 
     @Override
@@ -91,7 +101,8 @@ public class OpenSearchSearchHandler implements SearchHandler<SimpleSearchReques
         }
 
         if (request.getQuery() != null) {
-            stream = stream.peek(new QueryReranker(request.getQuery(), request.getLanguage(), request.getDefaultLanguage()));
+            stream = stream.peek(new QueryReranker(request.getQuery(), request.getLanguage(),
+                    request.getDefaultLanguage(), synonyms));
         }
 
         return ResultScorer.adjustByNormalizedOpenSearchScore(stream)

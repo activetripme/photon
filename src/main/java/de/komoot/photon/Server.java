@@ -1,9 +1,6 @@
 package de.komoot.photon;
 
-import com.fasterxml.jackson.core.Version;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.module.SimpleModule;
+import de.komoot.photon.analyzer.config.AnalyzerConfig;
 import de.komoot.photon.config.PhotonDBConfig;
 import de.komoot.photon.nominatim.model.NameNormalizer;
 import de.komoot.photon.opensearch.*;
@@ -17,18 +14,26 @@ import org.apache.logging.log4j.Logger;
 import org.codelibs.opensearch.runner.OpenSearchRunner;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.client.json.JsonData;
-import org.opensearch.client.json.jackson.JacksonJsonpMapper;
+import org.opensearch.client.json.jackson3.JacksonJsonpMapper;
 import org.opensearch.client.opensearch.OpenSearchClient;
 import org.opensearch.client.opensearch._types.HealthStatus;
 import org.opensearch.client.opensearch._types.OpenSearchException;
+import org.opensearch.client.opensearch.tasks.GroupBy;
+import org.opensearch.client.transport.OpenSearchTransport;
 import org.opensearch.client.transport.httpclient5.ApacheHttpClient5TransportBuilder;
 import org.opensearch.common.Priority;
 import org.opensearch.transport.client.Requests;
+import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
+import org.opensearch.client.util.MissingRequiredPropertyException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.module.SimpleModule;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeUnit;
 
 @NullMarked
@@ -60,7 +65,9 @@ public class Server {
 
     private static final Logger LOGGER = LogManager.getLogger();
 
-    protected OpenSearchClient client;
+    final PhotonDocSerializer photonDocSerializer = new PhotonDocSerializer();
+
+    private final OpenSearchTransport transport;
     @Nullable private OpenSearchRunner runner = null;
 
     public Server(PhotonDBConfig config, boolean create) throws IOException {
@@ -91,15 +98,16 @@ public class Server {
                     .toArray(HttpHost[]::new);
         }
 
-        final var mapper = new JacksonJsonpMapper();
-        mapper.objectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-
-        final var transport = ApacheHttpClient5TransportBuilder
-                .builder(hosts)
-                .setMapper(mapper)
+        final var mapper = JsonMapper.builder()
+                .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+                .configure(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, false)
+                .addModule(new SimpleModule().addSerializer(photonDocSerializer))
                 .build();
 
-        client = new OpenSearchClient(transport);
+        transport = ApacheHttpClient5TransportBuilder
+                .builder(hosts)
+                .setMapper(new JacksonJsonpMapper(mapper))
+                .build();
 
         waitForReady();
     }
@@ -165,12 +173,48 @@ public class Server {
     }
 
     public void waitForReady() throws IOException {
-        client.cluster().health(h -> h.waitForStatus(HealthStatus.Yellow));
+        getClient().cluster().health(h -> h.waitForStatus(HealthStatus.Yellow));
     }
 
     public void refreshIndexes() throws IOException {
         waitForReady();
-        client.indices().refresh(r -> r.index(PhotonIndex.NAME));
+        getClient().indices().refresh(r -> r.index(PhotonIndex.NAME));
+    }
+
+    public void mergeSegments() {
+        var client = getClient();
+        try {
+            LOGGER.info("Merging segments.");
+            try {
+                client.indices().forcemerge(m -> m
+                        .waitForCompletion(false)
+                        .index(PhotonIndex.NAME));
+            } catch (RuntimeException e) {
+                // Work around a bug in opensearch-java where the response
+                // isn't unpacked properly.
+                // https://github.com/opensearch-project/opensearch-java/issues/2147
+                if (!(e.getCause() instanceof MissingRequiredPropertyException)) {
+                    throw e;
+                }
+            }
+            while (true) {
+                var tasks = client.tasks().list(l -> l
+                        .groupBy(GroupBy.None)
+                        .actions("indices:admin/forcemerge")
+                        .waitForCompletion(false)).tasks();
+                if (tasks == null || tasks.groupedByNone().isEmpty()) {
+                    LOGGER.info("Forcemerge completed.");
+                    break;
+                } else {
+                    for (var ti : tasks.groupedByNone()) {
+                        LOGGER.info("Still running: {}", ti.action());
+                    }
+                    TimeUnit.SECONDS.sleep(1);
+                }
+            }
+            } catch (IOException | InterruptedException e) {
+            LOGGER.warn("Could not force-merge database.");
+        }
     }
 
     public void shutdown() {
@@ -184,54 +228,71 @@ public class Server {
         }
     }
 
-    public void recreateIndex(DatabaseProperties dbProperties) throws IOException {
+    public void recreateIndex(DatabaseProperties dbProperties, List<String> normalizationFilters) throws IOException {
         // delete any existing data
+        var client = getClient();
         if (client.indices().exists(e -> e.index(PhotonIndex.NAME)).value()) {
             client.indices().delete(d -> d.index(PhotonIndex.NAME));
         }
 
-        new IndexSettingBuilder().setShards(5).createIndex(client, PhotonIndex.NAME);
+        new IndexSettingBuilder()
+                .setShards(5)
+                .createIndex(client, PhotonIndex.NAME, normalizationFilters);
 
         new IndexMapping(dbProperties.getReverseOnly()).putMapping(client, PhotonIndex.NAME);
+        dbProperties.setSynonymFiltersAvailable(true);
 
         saveToDatabase(dbProperties);
     }
 
-    public void updateIndexSettings(@Nullable String synonymFile) throws IOException {
+    public void updateIndexSettings(@Nullable ConfigSynonyms synonyms) throws IOException {
         // This ensures we are on the right version. Do not mess with the
         // database if the version does not fit.
         var dbProperties = loadFromDatabase();
 
-        if (dbProperties.getSynonymsInstalled() || synonymFile != null) {
+        if (dbProperties.getSynonymsInstalled()) {
+            dbProperties.setSynonymFiltersAvailable(true);
+        }
+
+        if (dbProperties.getSynonymsInstalled() || synonyms != null) {
+            if (synonyms != null && !dbProperties.getSynonymFiltersAvailable()) {
+                LOGGER.error("""
+                        This database cannot add synonyms on the fly.
+
+                        You either need to reimport the database with the current version of Photon
+                        or run 'photon serve' once with synonyms enabled using Photon 1.3.0.
+                        """);
+                throw new UsageException("Database does not support synonyms.");
+            }
 
             try {
-                (new IndexSettingBuilder()).setSynonymFile(synonymFile).updateIndex(client, PhotonIndex.NAME);
+                (new IndexSettingBuilder(synonyms)).updateIndex(getClient(), PhotonIndex.NAME);
             } catch (OpenSearchException ex) {
                 closeClientQuietly();
                 throw new UsageException("Could not install synonyms: " + ex.getMessage());
             }
 
-            dbProperties.setSynonymsInstalled(synonymFile != null);
+            dbProperties.setSynonymsInstalled(synonyms != null);
             saveToDatabase(dbProperties);
         }
     }
 
     private void closeClientQuietly() {
         try {
-            client._transport().close();
+            transport.close();
         } catch (Exception e) {
             LOGGER.warn("Error closing OpenSearch client transport", e);
         }
     }
 
     public void saveToDatabase(DatabaseProperties dbProperties) throws IOException {
-        client.indices().putMapping(m -> m
+        getClient().indices().putMapping(m -> m
                 .index(PhotonIndex.NAME)
                 .meta(PhotonIndex.META_DB_PROPERTIES, JsonData.of(dbProperties)));
     }
 
     public DatabaseProperties loadFromDatabase() throws IOException {
-        var meta = client.indices()
+        var meta = getClient().indices()
                 .getMapping(m -> m.index(PhotonIndex.NAME))
                 .get(PhotonIndex.NAME)
                 .mappings()
@@ -241,57 +302,50 @@ public class Server {
             throw new UsageException("Cannot access property meta data. Database too old?");
         }
 
-        final var mapper = new ObjectMapper();
-        mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        final var mapper = JsonMapper.builder()
+                .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+                .build();
         return meta.get(PhotonIndex.META_DB_PROPERTIES).to(DatabaseProperties.class, new JacksonJsonpMapper(mapper));
     }
 
-    public Importer createImporter(DatabaseProperties dbProperties) {
-        // Tests use this path and drive refresh() explicitly; don't tune refresh_interval,
-        // or the explicit refresh() calls would no-op against refresh_interval=-1.
-        return createImporter(dbProperties, 1, false);
+    public Importer createImporter(DatabaseProperties dbProperties, AnalyzerConfig analyzerConfig, int maxConcurrentRequests, boolean tuneRefresh) {
+        photonDocSerializer.configure(dbProperties, analyzerConfig);
+        var importer = new OpenSearchImporter(transport, maxConcurrentRequests);
+        if (tuneRefresh) {
+            importer.disableRefresh();
+        }
+        return importer;
     }
 
-    public Importer createImporter(DatabaseProperties dbProperties, int maxConcurrentRequests) {
-        return createImporter(dbProperties, maxConcurrentRequests, true);
+    public Updater createUpdater(DatabaseProperties dbProperties, AnalyzerConfig analyzerConfig) {
+        photonDocSerializer.configure(dbProperties, analyzerConfig);
+        return new de.komoot.photon.opensearch.Updater(transport);
     }
 
-    private Importer createImporter(DatabaseProperties dbProperties, int maxConcurrentRequests, boolean tuneRefresh) {
-        registerPhotonDocSerializer(dbProperties);
-        return new de.komoot.photon.opensearch.Importer(client, maxConcurrentRequests, tuneRefresh);
-    }
-
-    public Updater createUpdater(DatabaseProperties dbProperties) {
-        registerPhotonDocSerializer(dbProperties);
-        return new de.komoot.photon.opensearch.Updater(client);
-    }
-
-    public SearchHandler<SimpleSearchRequest> createSearchHandler(int queryTimeoutSec) {
-        return createSearchHandler(queryTimeoutSec, null);
+    public SearchHandler<SimpleSearchRequest> createSearchHandler(int queryTimeoutSec, @Nullable ConfigSynonyms synonyms) {
+        return createSearchHandler(queryTimeoutSec, null, synonyms);
     }
 
     public SearchHandler<SimpleSearchRequest> createSearchHandler(int queryTimeoutSec,
                                                                   @Nullable NameNormalizer nameNormalizer) {
-        return new OpenSearchSearchHandler(client, queryTimeoutSec, nameNormalizer);
+        return createSearchHandler(queryTimeoutSec, nameNormalizer, null);
+    }
+
+    public SearchHandler<SimpleSearchRequest> createSearchHandler(int queryTimeoutSec,
+                                                                  @Nullable NameNormalizer nameNormalizer,
+                                                                  @Nullable ConfigSynonyms synonyms) {
+        return new OpenSearchSearchHandler(getClient(), queryTimeoutSec, nameNormalizer, synonyms);
     }
 
     public SearchHandler<StructuredSearchRequest> createStructuredSearchHandler(int queryTimeoutSec) {
-        return new OpenSearchStructuredSearchHandler(client, queryTimeoutSec);
+        return new OpenSearchStructuredSearchHandler(getClient(), queryTimeoutSec);
     }
 
     public SearchHandler<ReverseRequest> createReverseHandler(int queryTimeoutSec) {
-        return new OpenSearchReverseHandler(client, queryTimeoutSec);
+        return new OpenSearchReverseHandler(getClient(), queryTimeoutSec);
     }
 
-    protected OpenSearchClient getClient() {
-        return client;
-    }
-
-    private void registerPhotonDocSerializer(DatabaseProperties dbProperties) {
-        final var module = new SimpleModule("PhotonDocSerializer",
-                new Version(1, 0, 0, null, null, null));
-        module.addSerializer(PhotonDoc.class, new PhotonDocSerializer(dbProperties));
-
-        ((JacksonJsonpMapper) client._transport().jsonpMapper()).objectMapper().registerModule(module);
+    public OpenSearchClient getClient() {
+        return new OpenSearchClient(transport);
     }
 }

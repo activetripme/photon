@@ -1,13 +1,13 @@
 package de.komoot.photon;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 import java.io.File;
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -56,10 +56,11 @@ public class ConfigNamePrefixes {
     public static ConfigNamePrefixes loadFromFile(@Nullable String path) {
         if (path == null) return new ConfigNamePrefixes();
         try {
-            return new ObjectMapper()
+            return JsonMapper.builder()
                     .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+                    .build()
                     .readValue(new File(path), ConfigNamePrefixes.class);
-        } catch (IOException e) {
+        } catch (JacksonException e) {
             throw new UsageException("Cannot read name prefixes file '" + path + "': " + e.getMessage());
         }
     }

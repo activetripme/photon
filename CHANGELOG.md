@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
+## [1.3.4] - 2026-11-29 (activetripme)
+
+* merge upstream komoot/photon master (83 commits since 1.3.0): configurable name
+  analyzer with abbreviation and spelling variants (ICU normalizer), synonym handling,
+  categories from Nominatim's `categories` column, asynchronous importer and updater,
+  Jackson 3, forced merge at the end of import; database format unchanged (1.0.0-4)
+* own search changes of the fork (cross-script variants, name-prefix stripping,
+  lenient merging, close-variant reranking) are kept and combined with the upstream ones
+
 ## [1.3.3] - 2026-11-29 (activetripme)
 
 * wait up to 5 minutes (system property `photon.clusterHealthTimeoutSec`) for the index

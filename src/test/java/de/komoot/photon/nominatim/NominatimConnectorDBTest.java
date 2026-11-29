@@ -1,7 +1,6 @@
 package de.komoot.photon.nominatim;
 
 import de.komoot.photon.DatabaseProperties;
-import de.komoot.photon.PhotonDoc;
 import de.komoot.photon.config.PostgresqlConfig;
 import de.komoot.photon.nominatim.testdb.*;
 import org.assertj.core.api.InstanceOfAssertFactories;
@@ -70,13 +69,12 @@ class NominatimConnectorDBTest {
     private void readEntireDatabase() {
         setupImporter();
 
-        ImportThread importThread = new ImportThread(importer);
         try {
             for (var country: connector.getCountriesFromDatabase()) {
-                connector.readCountry(country, importThread);
+                connector.readCountry(country, importer);
             }
         } finally {
-            importThread.finish();
+            importer.finish();
         }
     }
 
@@ -112,13 +110,12 @@ class NominatimConnectorDBTest {
 
         setupImporter();
 
-        ImportThread importThread = new ImportThread(importer);
         try {
-            connector.readCountry("uk", importThread);
-            connector.readCountry("hu", importThread);
-            connector.readCountry("nl", importThread);
+            connector.readCountry("uk", importer);
+            connector.readCountry("hu", importer);
+            connector.readCountry("nl", importer);
         } finally {
-            importThread.finish();
+            importer.finish();
         }
 
         assertThat(importer.getFinishCalled()).isEqualTo(1);
@@ -598,7 +595,7 @@ class NominatimConnectorDBTest {
     }
 
     @Test
-    void testBAdminLevelOfNonBoundariesIsIgnored() {
+    void testAdminLevelOfNonBoundariesIsIgnored() {
         var place = new PlacexTestRow("boundary", "something").name("Rio")
                 .ranks(16)
                 .country("us")
@@ -612,4 +609,32 @@ class NominatimConnectorDBTest {
                 .hasFieldOrPropertyWithValue("extratags", Map.of("foo", "bar"));
 
     }
+
+    @Test
+    void testImportCategoriesFromColumn() {
+        jdbc.execute("ALTER TABLE placex ADD COLUMN categories VARCHAR ARRAY");
+        new PlacexTestRow("amenity", "restaurant").name("Spot")
+                .categories("osm.amenity.restaurant", "osm.tourism.hotel").add(jdbc);
+
+        readEntireDatabase();
+
+        assertThat(importer).singleElement()
+                .hasFieldOrPropertyWithValue("categories",
+                        Set.of("osm.amenity.restaurant", "osm.tourism.hotel"));
+    }
+
+    @Test
+    void testImportCategoriesFromColumnKeepsLinkedPlace() {
+        jdbc.execute("ALTER TABLE placex ADD COLUMN categories VARCHAR ARRAY");
+        new PlacexTestRow("boundary", "administrative").name("Town").ranks(16)
+                .extraTag("linked_place", "city")
+                .categories("osm.boundary.administrative").add(jdbc);
+
+        readEntireDatabase();
+
+        assertThat(importer).singleElement()
+                .hasFieldOrPropertyWithValue("categories",
+                        Set.of("osm.boundary.administrative", "osm.place.city"));
+    }
+
 }
